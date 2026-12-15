@@ -3,16 +3,16 @@
 The hello message fixes the caps; every batch then carries one slot of
 events, marks and fills, and this bot answers with its orders for that slot.
 
-Idea: most new coins die within minutes, so never buy a launch blind.
-Wait until a coin has already proven demand -- real reserves of a few SOL,
-dozens of trades from many distinct buyers, buy volume dominating sell
-volume, price well above its create price and still near its peak with
-fresh inflow -- then buy as large as the per-order cap allows (up to a
-fixed ceiling), because the cap, not the cash, is the binding constraint.
-Exit mechanically: a hard stop, a trailing stop once in profit, a plain
-take-profit, a time stop so the five position slots keep rotating across
-many distinct coins, and an inactivity exit when trading dries up.
-Each coin is traded at most once.
+Idea: most new coins die within minutes, and the ones that run do most of
+it early, while their real reserves are still only a few SOL. So scalp
+that first leg: wait for first proof of demand (real reserves of a few
+SOL, a handful of distinct buyers, buy volume ahead of sell volume,
+price above its create price and still near its peak with fresh inflow),
+buy up to the per-order cap, then leave quickly -- a short time stop of
+about two minutes, a disaster stop, and a far take-profit for the rare
+coin that explodes inside the window. Holding longer mostly gives the
+move back. Each coin is traded at most once, so the five position slots
+keep rotating across many distinct coins.
 """
 
 import os
@@ -27,28 +27,43 @@ SOL = makefun_bot.LAMPORTS_PER_SOL
 
 # Entry filters.
 MIN_AGE_SLOTS = 25
-MAX_AGE_SLOTS = 3600          # about 24 minutes at 2.5 slots per second
-MIN_REAL_QUOTE = 2 * SOL      # proven demand before risking anything
-MAX_REAL_QUOTE = 70 * SOL     # already large: upside per unit risk shrinks
-MIN_TRADES = 25
-MIN_BUYERS = 12
-MIN_BUY_SHARE = 0.72          # buy volume / (buy + sell volume), lifetime
-MIN_PRICE_RISE = 1.35         # versus the create price
-MAX_OFF_PEAK = 0.88           # price must still be within 12% of its peak
-RECENT_SLOTS = 300            # momentum lookback, about 2 minutes
-MIN_RECENT_GROWTH = 1.12      # real reserves growth over the lookback
-MIN_BUY = SOL // 50           # 0.02 SOL, safely over the 0.01 round-trip bar
-MAX_BUY = (3 * SOL) // 10     # 0.30 SOL ceiling per coin
+MAX_AGE_SLOTS = 3600            # about 24 minutes at 2.5 slots per second
+MIN_REAL_QUOTE = 2 * SOL        # first proof of demand; cap then allows 0.02
+MAX_REAL_QUOTE = 5 * SOL        # the early leg is over once reserves grow
+MIN_TRADES = 10
+MIN_BUYERS = 5
+MIN_BUY_SHARE = 0.60            # buy volume / (buy + sell volume), lifetime
+MIN_PRICE_RISE = 1.10           # versus the create price
+MAX_OFF_PEAK = 0.88             # price still within 12% of its peak
+RECENT_SLOTS = 300              # momentum lookback, about 2 minutes
+MIN_RECENT_GROWTH = 1.05        # real reserves growth over the lookback
+MIN_BUY = SOL // 50             # 0.02 SOL, safely over the 0.01 round-trip bar
+MAX_BUY = SOL // 20             # 0.05 SOL ceiling per coin
 
 # Exit rules, as fractions of entry cost.
-STOP_LOSS = 0.72              # sell at -28%
-TAKE_PROFIT = 1.50            # sell at +50%
-TRAIL_ARM = 1.22              # trailing stop arms at +22%
-TRAIL_GIVEBACK = 0.84        # then sell 16% below the best price seen
-MAX_HOLD_SLOTS = 4500         # about 30 minutes, then rotate the slot
-QUIET_SLOTS = 900             # no trade for about 6 minutes: leave
+STOP_LOSS = 0.80                # disaster stop at -20%
+TAKE_PROFIT = 2.50              # bank the rare explosion at +150%
+TRAIL_ARM = 1.30                # trailing stop arms at +30%
+TRAIL_GIVEBACK = 0.85           # then sell 15% below the best price seen
+MAX_HOLD_SLOTS = 300            # about 2 minutes, then rotate the slot
+QUIET_SLOTS = 100000            # the time stop already covers inactivity
 SELL_SLIPPAGE_BPS = 2500
 BUY_SLIPPAGE_BPS = 1500
+
+# Guardrail pace: the final window is 6 hours (about 54,000 slots) and a
+# qualifying entry needs round trips on at least 20 coins. The strict
+# filters alone may not trade that often in a quiet window, so when the
+# entry pace falls behind, a looser filler tier trades minimum size on
+# merely plausible coins. It never fires while the strict tier is ahead.
+WINDOW_SLOTS = 54000
+TARGET_COINS = 24
+FILLER_MAX_REAL_QUOTE = 15 * SOL
+FILLER_MIN_TRADES = 8
+FILLER_MIN_BUYERS = 4
+FILLER_MIN_BUY_SHARE = 0.50
+FILLER_MAX_OFF_PEAK = 0.75
+FILLER_MIN_GROWTH = 0.98
+FILLER_BUY = SOL // 50          # 0.02 SOL, the strict tier's minimum
 
 
 class Coin:
@@ -77,6 +92,8 @@ class Coin:
 
 
 coins = {}
+start_slot = None
+entered_count = 0
 
 
 def price_of(curve):
@@ -129,8 +146,12 @@ def recent_growth(coin, slot, real_quote):
     return 0.0
 
 
-def entry_candidate(state, mint, slot):
-    """Return the buy size in lamports when a coin passes every filter."""
+def entry_candidate(state, mint, slot, filler=False):
+    """Return the buy size in lamports when a coin passes every filter.
+
+    With filler=True the looser guardrail-pace tier applies instead and
+    the size is the fixed minimum.
+    """
     coin = coins.get(mint)
     curve = state.curves.get(mint)
     if coin is None or curve is None or curve.complete or coin.done:
@@ -141,27 +162,44 @@ def entry_candidate(state, mint, slot):
     if age < MIN_AGE_SLOTS or age > MAX_AGE_SLOTS:
         return 0
     real = curve.real_quote_reserves
-    if real < MIN_REAL_QUOTE or real > MAX_REAL_QUOTE:
+    max_real = FILLER_MAX_REAL_QUOTE if filler else MAX_REAL_QUOTE
+    if real < MIN_REAL_QUOTE or real > max_real:
         return 0
-    if coin.trades < MIN_TRADES or len(coin.buyers) < MIN_BUYERS:
+    min_trades = FILLER_MIN_TRADES if filler else MIN_TRADES
+    min_buyers = FILLER_MIN_BUYERS if filler else MIN_BUYERS
+    if coin.trades < min_trades or len(coin.buyers) < min_buyers:
         return 0
     total = coin.buy_volume + coin.sell_volume
-    if total <= 0 or coin.buy_volume / total < MIN_BUY_SHARE:
+    min_share = FILLER_MIN_BUY_SHARE if filler else MIN_BUY_SHARE
+    if total <= 0 or coin.buy_volume / total < min_share:
         return 0
     price = price_of(curve)
     if price is None or coin.create_price <= 0:
         return 0
-    if price < coin.create_price * MIN_PRICE_RISE:
+    if not filler and price < coin.create_price * MIN_PRICE_RISE:
         return 0
-    if price < coin.peak_price * MAX_OFF_PEAK:
+    max_off_peak = FILLER_MAX_OFF_PEAK if filler else MAX_OFF_PEAK
+    if price < coin.peak_price * max_off_peak:
         return 0
-    if recent_growth(coin, slot, real) < MIN_RECENT_GROWTH:
+    min_growth = FILLER_MIN_GROWTH if filler else MIN_RECENT_GROWTH
+    if recent_growth(coin, slot, real) < min_growth:
         return 0
     cap = state.max_buy_lamports(mint)
-    size = min(cap, MAX_BUY)
+    size = min(cap, FILLER_BUY if filler else MAX_BUY)
     if size < MIN_BUY:
         return 0
     return size
+
+
+def behind_pace(slot):
+    """True when entries so far lag the 20-coin guardrail pace."""
+    if start_slot is None or entered_count >= TARGET_COINS:
+        return False
+    elapsed = slot - start_slot
+    if elapsed < WINDOW_SLOTS // 12:
+        return False
+    pace = TARGET_COINS * min(elapsed, WINDOW_SLOTS) / WINDOW_SLOTS
+    return entered_count < pace - 1
 
 
 def exit_reason(state, mint, slot):
@@ -200,7 +238,10 @@ def exit_reason(state, mint, slot):
 
 def on_batch(state, batch):
     """Decide this slot's orders: exits first, then fresh entries."""
+    global start_slot, entered_count
     slot = batch["slot"]
+    if start_slot is None:
+        start_slot = slot
     observe(state, batch)
     caps = state.hello["caps"]
     tx = state.tx_fee_lamports()
@@ -224,9 +265,12 @@ def on_batch(state, batch):
     free_slots = caps["max_open_positions"] - state.committed_position_count()
     free_cash = state.free_cash_lamports()
     if free_slots > 0:
+        filler = behind_pace(slot)
         scored = []
         for mint in coins:
             size = entry_candidate(state, mint, slot)
+            if not size and filler:
+                size = entry_candidate(state, mint, slot, filler=True)
             if size:
                 curve = state.curves[mint]
                 scored.append((recent_growth(coins[mint], slot,
@@ -246,6 +290,7 @@ def on_batch(state, batch):
             })
             coin = coins[mint]
             coin.entered_slot = slot
+            entered_count += 1
             coin.entry_price = price_of(state.curves[mint])
             coin.best_price = coin.entry_price
             free_cash -= size + tx
